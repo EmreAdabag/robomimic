@@ -19,6 +19,7 @@ import robomimic.utils.obs_utils as ObsUtils
 
 from robomimic.algo import register_algo_factory_func, PolicyAlgo
 
+from pandadotpytorch.mpcpanda import PandaEETrackingMPCLayer
 
 @register_algo_factory_func("bc")
 def algo_config_to_class(algo_config):
@@ -177,8 +178,13 @@ class BC(PolicyAlgo):
             losses (dict): dictionary of losses computed over the batch
         """
         losses = OrderedDict()
-        a_target = batch["actions"]
         actions = predictions["actions"]
+        a_target = batch["actions"][:,:actions.shape[1],:]
+
+        # supervision_indices = torch.tensor([0,1,2,3,4,5,6,7,8,9], device=actions.device)
+        # actions = actions[:, supervision_indices, :]
+        # a_target = a_target[:, supervision_indices, :]
+
         losses["l2_loss"] = nn.MSELoss()(actions, a_target)
         losses["l1_loss"] = nn.SmoothL1Loss()(actions, a_target)
         # cosine direction loss on eef delta position
@@ -692,6 +698,38 @@ class BC_Transformer(BC):
             encoder_kwargs=ObsUtils.obs_encoder_kwargs_from_config(self.obs_config.encoder),
             **BaseNets.transformer_args_from_config(self.algo_config.transformer),
         )
+
+        # square
+        self.scale = torch.tensor([0.60148066, 0.8131309 , 0.38861993, 1.3227022 , 1.0020438 ,1.1345147 , 1.8473644, 0.02160325, 0.02062519], device=self.device)
+        self.offset = torch.tensor([0.47433087,  0.94933975, -0.06329319, -1.3806449 ,  0.21436274, 2.4209604 ,  1.0553037, 0.02027409, -0.02101717], device=self.device)
+
+
+        # lift
+        # self.scale = torch.tensor([0.2806792 , 0.41592544, 0.18729036, 0.42120016, 0.20262541, 0.37093928, 0.7342546, 0.01280932, 0.0115944], device=self.device)
+        # self.offset = torch.tensor([-0.03401133,  0.56654316,  0.04472703, -2.2583189 , -0.01904401, 3.0475502 ,  0.67210728, 0.02740401, -0.02882084], device=self.device)
+
+        urdf_path = "pandadotpytorch/robot_description/panda_with_gripper.urdf"
+        mpc_T = 50
+        mpc_dt = 0.01
+        self.mpc_layer = PandaEETrackingMPCLayer(
+            urdf_path=urdf_path,
+            T=mpc_T,
+            dt=mpc_dt,
+            device=self.device,
+            with_gravity=True,
+            lqr_iter=1,
+            eps=1e-1,
+            verbose=-1,
+        )
+        self.mpc_layer = self.mpc_layer.to(self.device)
+        self.enable_mpc_training = True
+        self.enable_mpc_inference = False
+        self.sparse_goals = True
+        self.qweight = torch.tensor(4.0, device=self.device)
+        self.vweight = torch.tensor(1e-3, device=self.device)
+        self.uweight = torch.tensor(1e-9, device=self.device)
+        self.goal_indices = torch.tensor([1,4,9], device=self.device)
+
         self._set_params_from_config()
         self.nets = self.nets.float().to(self.device)
         
@@ -761,9 +799,53 @@ class BC_Transformer(BC):
 
         predictions = OrderedDict()
         predictions["actions"] = self.nets["policy"](obs_dict=batch["obs"], actions=None, goal_dict=batch["goal_obs"])
-        if not self.supervise_all_steps:
-            # only supervise final timestep
-            predictions["actions"] = predictions["actions"][:, -1, :]
+        # unnormalize
+        predictions["actions"] = predictions["actions"] * self.scale + self.offset
+
+        if self.enable_mpc_training:
+            joint_goals = predictions["actions"][:, :, :7]
+            
+            # sparsify
+            if self.sparse_goals:
+                joint_goals = joint_goals[:, self.goal_indices, :]
+            goal_timesteps = 5 * (1 + self.goal_indices)
+            
+            # sparse_multiplier = 2 if self.sparse_goals else 1
+            # goal_timesteps = 5 * (1 + torch.arange(joint_goals.shape[1], device=self.device)) * sparse_multiplier
+            
+            qcur = batch['obs']['robot0_joint_pos'][:, -1, :]   # [B, history, joints]
+            vcur = batch['obs']['robot0_joint_vel'][:, -1, :]   # [B, history, joints]
+            xcur = torch.hstack([qcur, vcur])
+
+            x_mpc, u_mpc, obj, converged_mask = self.mpc_layer(
+                xcur, 
+                joint_goals,  
+                goal_timesteps, 
+                self.qweight, 
+                self.vweight, 
+                self.uweight
+            )
+
+            mask_b = converged_mask.view(-1,1,1)
+            x_mpc = torch.where(mask_b, x_mpc, torch.zeros_like(x_mpc))
+            u_mpc = torch.where(mask_b, u_mpc, torch.zeros_like(u_mpc))
+
+            action_indices = torch.arange(x_mpc.shape[1], device=self.device)[5::5]
+            x_mpc_pred = x_mpc[:,action_indices,:7]
+
+            gripper_pred = predictions["actions"][:,:len(action_indices),7:]
+
+            # breakpoint()
+            predictions["actions"] = torch.cat([x_mpc_pred, gripper_pred], dim=2)
+        else:
+            if not self.supervise_all_steps:
+                # only supervise final timestep
+                predictions["actions"] = predictions["actions"][:, -1, :]
+        
+        # renormalize
+        predictions["actions"] = (predictions["actions"] - self.offset) / self.scale
+
+        
         return predictions
 
     def get_action(self, obs_dict, goal_dict=None):
@@ -781,7 +863,35 @@ class BC_Transformer(BC):
 
         if self.supervise_all_steps:
             if self.algo_config.transformer.pred_future_acs:
-                output = output[:, 0, :]
+        
+                if self.enable_mpc_inference:
+                    traj = output * self.scale + self.offset # [1, 10, 9]
+                    joint_goals = traj[:, :, :7]
+
+                    # sparsify
+                    if self.sparse_goals:
+                        joint_goals = joint_goals[:, 1::2, :]
+                    
+                    sparse_multiplier = 2 if self.sparse_goals else 1
+                    goal_timesteps = 5 * (1 + torch.arange(joint_goals.shape[1], device=self.device)) * sparse_multiplier
+
+                    qcur = obs_dict['robot0_joint_pos'][:, -1, :] # [B, history, joints]
+                    vcur = obs_dict['robot0_joint_vel'][:, -1, :] # [B, history, joints]
+                    xcur = torch.hstack([qcur, vcur])
+
+                    x_traj, u_traj, _, converged_mask = self.mpc_layer(
+                        xcur,
+                        joint_goals,
+                        goal_timesteps,
+                        self.qweight,
+                        self.vweight,
+                        self.uweight
+                    )
+
+                    output = torch.hstack([x_traj[0,5,:7], traj[0,0,7:]]).unsqueeze(0)
+                else:
+                    output = output[:, 0, :]
+                    output = output * self.scale + self.offset
             else:
                 output = output[:, -1, :]
         else:

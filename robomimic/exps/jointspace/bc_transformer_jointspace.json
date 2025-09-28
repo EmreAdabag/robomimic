@@ -6,13 +6,13 @@
         "logging": {
             "terminal_output_to_txt": true,
             "log_tb": true,
-            "log_wandb": false,
-            "wandb_proj_name": "debug"
+            "log_wandb": true,
+            "wandb_proj_name": "vlmpc"
         },
         "save": {
             "enabled": true,
             "every_n_seconds": null,
-            "every_n_epochs": 20,
+            "every_n_epochs": null,
             "epochs": [],
             "on_best_validation": false,
             "on_best_rollout_return": false,
@@ -28,7 +28,7 @@
         "video_skip": 5,
         "rollout": {
             "enabled": true,
-            "n": 5,
+            "n": 2,
             "horizon": 400,
             "rate": 50,
             "warmstart": 0,
@@ -119,9 +119,9 @@
     },
     "train": {
         "data": null,
-        "output_dir": "/home/jialeng/Desktop/robomimic/results/bc_transformer_trained_models",
+        "output_dir": "results/bc_transformer_trained_models",
         "normalize_weights_by_ds_size": false,
-        "num_data_workers": 0,
+        "num_data_workers": 4,
         "hdf5_cache_mode": "all",
         "hdf5_use_swmr": true,
         "hdf5_load_next_obs": true,
@@ -150,11 +150,10 @@
         },
         "goal_mode": null,
         "cuda": true,
-        "batch_size": 128,
-        "num_epochs": 200,
+        "batch_size": 32,
+        "num_epochs": 10,
         "seed": 1,
-        "max_grad_norm": null,
-        "next_obs_supervision_horizon": 1
+        "max_grad_norm": null
     },
     "algo": {
         "optim_params": {
@@ -252,9 +251,9 @@
             "block_output_dropout": 0.1,
             "sinusoidal_embedding": false,
             "activation": "gelu",
-            "supervise_all_steps": false,
+            "supervise_all_steps": true,
             "nn_parameter_for_timesteps": true,
-            "pred_future_acs": false
+            "pred_future_acs": true
         }
     },
     "observation": {
@@ -264,6 +263,7 @@
                     "robot0_eef_pos",
                     "robot0_eef_quat",
                     "robot0_joint_pos",
+                    "robot0_joint_vel",
                     "object"
                 ],
                 "rgb": [],
