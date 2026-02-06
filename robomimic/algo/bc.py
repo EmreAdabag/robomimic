@@ -2,11 +2,12 @@
 Implementation of Behavioral Cloning (BC).
 """
 from collections import OrderedDict
-
+import math
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.distributions as D
+from torch.nn.utils import parametrize
 
 import robomimic.models.base_nets as BaseNets
 import robomimic.models.obs_nets as ObsNets
@@ -18,6 +19,54 @@ import robomimic.utils.torch_utils as TorchUtils
 import robomimic.utils.obs_utils as ObsUtils
 
 from robomimic.algo import register_algo_factory_func, PolicyAlgo
+
+
+class _DenseProjection(nn.Module):
+    def __init__(self, flat_weight_dim, intrinsic_dim, device, dtype):
+        super().__init__()
+        assert flat_weight_dim > 0
+        assert intrinsic_dim > 0
+        p = torch.randn(flat_weight_dim, intrinsic_dim, device=device, dtype=dtype)
+        p = p / math.sqrt(intrinsic_dim)
+        self.register_buffer("P", p)
+
+    def forward(self, theta):
+        assert theta.dim() == 1
+        return self.P @ theta
+
+
+class _SubspaceParametrization(nn.Module):
+    def __init__(self, theta, param_shape):
+        super().__init__()
+        assert theta.dim() == 1
+        flat_dim = int(np.prod(param_shape))
+        object.__setattr__(self, "_theta", theta)
+        self._param_shape = param_shape
+        self._proj = _DenseProjection(flat_dim, theta.size(0), theta.device, theta.dtype)
+
+    def forward(self, weight):
+        delta = self._proj(self._theta).view(self._param_shape)
+        return weight + delta
+
+
+def apply_intrinsic_dimension_subspace(model, intrinsic_dim):
+    assert intrinsic_dim > 0
+    params = [(name, param.shape) for name, param in model.named_parameters()]
+    assert params
+    first_param = next(model.parameters())
+    theta = nn.Parameter(torch.zeros(intrinsic_dim, device=first_param.device, dtype=first_param.dtype))
+    model.theta = theta
+    for full_name, param_shape in params:
+        module_name, param_name = full_name.rsplit(".", 1) if "." in full_name else ("", full_name)
+        module = model.get_submodule(module_name) if module_name else model
+        assert not parametrize.is_parametrized(module, param_name)
+        parametrize.register_parametrization(
+            module,
+            param_name,
+            _SubspaceParametrization(theta, param_shape),
+        )
+        module.parametrizations[param_name].original.requires_grad_(False)
+    return theta
 
 
 @register_algo_factory_func("bc")
@@ -73,6 +122,17 @@ def algo_config_to_class(algo_config):
             algo_class, algo_kwargs = BC, {}
 
     return algo_class, algo_kwargs
+
+
+@register_algo_factory_func("bc_intrinsic")
+def algo_config_to_class_intrinsic(algo_config):
+    assert not algo_config.gaussian.enabled
+    assert not algo_config.gmm.enabled
+    assert not algo_config.vae.enabled
+    assert not algo_config.rnn.enabled
+    assert not algo_config.transformer.enabled
+    assert algo_config.intrinsic_dim > 0
+    return BC_Intrinsic, {}
 
 
 class BC(PolicyAlgo):
@@ -249,6 +309,20 @@ class BC(PolicyAlgo):
         """
         assert not self.nets.training
         return self.nets["policy"](obs_dict, goal_dict=goal_dict)
+
+
+class BC_Intrinsic(BC):
+    """
+    BC training with intrinsic dimension subspace.
+    """
+    def _create_networks(self):
+        assert not self.algo_config.gaussian.enabled
+        assert not self.algo_config.gmm.enabled
+        assert not self.algo_config.vae.enabled
+        assert not self.algo_config.rnn.enabled
+        assert not self.algo_config.transformer.enabled
+        super(BC_Intrinsic, self)._create_networks()
+        apply_intrinsic_dimension_subspace(self.nets["policy"], self.algo_config.intrinsic_dim)
 
 
 class BC_Gaussian(BC):

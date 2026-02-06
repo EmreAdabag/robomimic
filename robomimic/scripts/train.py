@@ -268,6 +268,9 @@ def train(config, device, resume=False):
     print("\n============= Model Summary =============")
     print(model)  # print model summary
     print("")
+    trainable_params = sum(param.numel() for param in model.nets.parameters() if param.requires_grad)
+    print("Trainable parameters: {}".format(trainable_params))
+    print("")
 
     # print all warnings before training begins
     print("*" * 50)
@@ -480,6 +483,10 @@ def main(args):
     if args.name is not None:
         config.experiment.name = args.name
 
+    if args.intrinsic_dim is not None:
+        assert config.algo_name == "bc_intrinsic"
+        config.algo.intrinsic_dim = args.intrinsic_dim
+
     # get torch device
     device = TorchUtils.get_torch_device(try_to_use_cuda=config.train.cuda)
 
@@ -547,6 +554,13 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help="(optional) if provided, override the dataset path defined in the config",
+    )
+
+    parser.add_argument(
+        "--intrinsic_dim",
+        type=int,
+        default=None,
+        help="(optional) intrinsic dimension override for bc_intrinsic",
     )
 
     # debug mode

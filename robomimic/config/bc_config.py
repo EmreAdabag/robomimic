@@ -106,3 +106,11 @@ class BCConfig(BaseConfig):
         self.algo.transformer.supervise_all_steps = False           # if true, supervise all intermediate actions, otherwise only final one
         self.algo.transformer.nn_parameter_for_timesteps = True     # if true, use nn.Parameter otherwise use nn.Embedding
         self.algo.transformer.pred_future_acs = False               # shift action prediction forward to predict future actions instead of past actions
+
+
+class BCIntrinsicConfig(BCConfig):
+    ALGO_NAME = "bc_intrinsic"
+
+    def algo_config(self):
+        super(BCIntrinsicConfig, self).algo_config()
+        self.algo.intrinsic_dim = None
